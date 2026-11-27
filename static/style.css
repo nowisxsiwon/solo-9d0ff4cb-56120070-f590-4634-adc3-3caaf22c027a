@@ -107,6 +107,11 @@ button.danger { background: transparent; border-color: rgba(255, 107, 107, .6); 
   font-size: 14px;
   line-height: 1;
 }
+.chip-write {
+  background: rgba(217, 140, 63, .12);
+  border-color: rgba(217, 140, 63, .55);
+  color: #ffd9b0;
+}
 
 .error-text { color: var(--bad); font-size: 12.5px; min-height: 1em; }
 
@@ -151,6 +156,33 @@ button.danger { background: transparent; border-color: rgba(255, 107, 107, .6); 
 .job-message.error { color: var(--bad); }
 .job-message.ok { color: var(--ok); }
 
+/* slot-idle wait attribution */
+.wait-panel {
+  margin-top: 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.wait-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.wait-head h3 { margin: 0; font-size: 13px; }
+.wait-active { color: var(--muted); font-size: 12.5px; }
+.wait-active.on { color: var(--accent); }
+.wait-active.on.wait-compressing { color: var(--accent); }
+.wait-active.on.wait-staged { color: var(--staged); }
+.wait-active.on.wait-writing { color: var(--warn); }
+.wait-active.ended { color: var(--ok); }
+.wait-rule { margin: 4px 0 8px; }
+.wait-reasons { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12.5px; }
+.wait-reason .dot { margin-right: 4px; }
+.wait-reason strong { font-weight: 600; }
+.wait-reason strong.hot { color: var(--accent); }
+.dot.wait-compressing { background: var(--accent); }
+.dot.wait-staged { background: var(--staged); }
+.dot.wait-writing { background: var(--warn); }
+.dot.wait-pending { background: #3a4150; }
+.wait-blocks { margin-top: 6px; }
+
 /* blocks */
 .board-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .legend { display: flex; flex-wrap: wrap; gap: 12px; color: var(--muted); font-size: 12px; }
@@ -160,6 +192,7 @@ button.danger { background: transparent; border-color: rgba(255, 107, 107, .6); 
 .dot.compressed { background: var(--staged); }
 .dot.written { background: var(--ok); }
 .dot.slow { background: var(--warn); }
+.dot.slow-write { background: #d98c3f; }
 .dot.dropped { background: #6b3b3b; border: 1px solid var(--bad); }
 
 .blocks {
@@ -197,6 +230,19 @@ button.danger { background: transparent; border-color: rgba(255, 107, 107, .6); 
   font-weight: 700;
 }
 .block.compressing { background: rgba(91, 140, 255, .14); border-color: var(--accent); }
+.block.slow-write { border-color: #d98c3f; }
+.block.slow-write::after {
+  content: "写慢";
+  position: absolute;
+  top: -7px;
+  left: -6px;
+  background: #d98c3f;
+  color: #241a00;
+  border-radius: 6px;
+  font-size: 10px;
+  padding: 0 4px;
+  font-weight: 700;
+}
 .block.dropped { background: rgba(255, 107, 107, .10); border-color: rgba(255, 107, 107, .5); opacity: .8; }
 .block.compressed { background: rgba(176, 124, 255, .16); border-color: var(--staged); }
 .block.written { background: rgba(63, 191, 127, .16); border-color: var(--ok); }

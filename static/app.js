@@ -12,13 +12,30 @@ const STATE_LABEL = {
 const state = {
   meta: null,
   job: null,
-  slow: new Map(), // block index -> delay ms
+  slow: new Map(), // block index -> compression delay ms
+  slowWrite: new Map(), // block index -> write delay ms (at most one)
   pollTimer: null,
   downloadUrl: null,
   sampleCache: null,
 };
 
 const $ = (id) => document.getElementById(id);
+
+function fmtSeconds(n) {
+  const seconds = Number(n) || 0;
+  return `${seconds.toFixed(2)}s`;
+}
+
+const WAIT_REASON_KEY = {
+  compressing: "w-compressing",
+  staged: "w-staged",
+  writing: "w-writing",
+};
+const WAIT_REASON_TEXT = {
+  compressing: "还在压缩",
+  staged: "压好了等开写",
+  writing: "正在写盘",
+};
 
 function fmtBytes(n) {
   if (n == null) return "—";
@@ -46,13 +63,13 @@ async function loadMeta() {
   state.meta = await api("/api/meta");
   $("sample-sha").textContent = state.meta.sample_sha256;
   $("base-delay").max = String(state.meta.base_delay_max);
-  buildBlockSelect();
+  buildBlockSelect($("slow-block"));
+  buildBlockSelect($("slow-write-block"));
   buildFailSelect();
   renderBlocks(null);
 }
 
-function buildBlockSelect() {
-  const select = $("slow-block");
+function buildBlockSelect(select) {
   select.innerHTML = "";
   for (let i = 0; i < state.meta.block_count; i += 1) {
     const option = document.createElement("option");
@@ -121,6 +138,50 @@ function addSlowBlock() {
   renderSlowChips();
 }
 
+function renderSlowWriteChips() {
+  const list = $("slow-write-list");
+  list.innerHTML = "";
+  if (state.slowWrite.size === 0) {
+    list.innerHTML = '<span class="hint">尚未拖慢任何块的写入。</span>';
+    return;
+  }
+  for (const [index, delay] of [...state.slowWrite.entries()].sort((a, b) => a[0] - b[0])) {
+    const chip = document.createElement("span");
+    chip.className = "chip chip-write";
+    chip.append(`写块 ${index} +${delay}ms `);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.title = "移除";
+    remove.setAttribute("aria-label", `移除块 ${index} 的写入拖慢`);
+    remove.textContent = "×";
+    chip.appendChild(remove);
+    remove.addEventListener("click", () => {
+      state.slowWrite.delete(index);
+      renderSlowWriteChips();
+    });
+    list.appendChild(chip);
+  }
+}
+
+function addSlowWriteBlock() {
+  const index = Number($("slow-write-block").value);
+  const delay = Number($("slow-write-delay").value);
+  $("form-error").textContent = "";
+  if (!Number.isInteger(delay) || delay < 0 || delay > 10000) {
+    $("form-error").textContent = "写盘延迟需为 0–10000 毫秒的整数。";
+    return;
+  }
+  if (delay === 0) {
+    state.slowWrite.delete(index);
+    renderSlowWriteChips();
+    return;
+  }
+  // Only one block: a single slow flush is enough to show both slots idling.
+  state.slowWrite.clear();
+  state.slowWrite.set(index, delay);
+  renderSlowWriteChips();
+}
+
 // --- job lifecycle ----------------------------------------------------------
 
 async function startJob(event) {
@@ -130,6 +191,7 @@ async function startJob(event) {
     level: Number($("level").value),
     base_delay_ms: Number($("base-delay").value) || 0,
     slow_blocks: Object.fromEntries(state.slow.entries()),
+    slow_write_blocks: Object.fromEntries(state.slowWrite.entries()),
     fail_write_at: $("fail-at").value ? Number($("fail-at").value) : null,
   };
   try {
@@ -193,6 +255,35 @@ function stopPolling() {
 
 // --- rendering --------------------------------------------------------------
 
+function renderWait(job) {
+  const wait = job.slot_wait || { total: 0, by_reason: {}, by_block: [], active: null };
+  const byReason = wait.by_reason || {};
+  for (const [reason, id] of Object.entries(WAIT_REASON_KEY)) {
+    const el = $(id);
+    if (!el) continue;
+    el.textContent = fmtSeconds(byReason[reason] || 0);
+    el.classList.toggle("hot", Boolean(wait.active && wait.active.reason === reason));
+  }
+
+  const active = $("wait-active");
+  if (wait.active) {
+    const label = WAIT_REASON_TEXT[wait.active.reason] || wait.active.reason;
+    active.textContent = `正在等：块 ${wait.active.block} · ${label} · ${fmtSeconds(wait.active.seconds)}`;
+    active.className = `wait-active on wait-${wait.active.reason}`;
+  } else if (job.state === "running") {
+    active.textContent = "当前没有压缩位在空等。";
+    active.className = "wait-active";
+  } else {
+    active.textContent = `作业已结束，累计 ${fmtSeconds(wait.total)}。`;
+    active.className = "wait-active ended";
+  }
+
+  const byBlock = (wait.by_block || []).map(
+    (item) => `块${item.block}·${item.reason_label} ${fmtSeconds(item.seconds)}`,
+  );
+  $("wait-by-block").textContent = byBlock.length ? byBlock.join("   ") : "—";
+}
+
 function applyJob(job) {
   if (!job) return;
   state.job = job;
@@ -208,6 +299,7 @@ function applyJob(job) {
   $("m-staging").textContent = String(job.staging_now);
   $("m-inflight").textContent = String(job.inflight);
   $("m-inflight-peak").textContent = String(job.inflight_peak);
+  $("m-wait-total").textContent = fmtSeconds(job.slot_wait ? job.slot_wait.total : 0);
   $("m-elapsed").textContent = `${job.elapsed.toFixed(2)}s`;
   $("m-size").textContent = job.gz_size ? fmtBytes(job.gz_size) : "—";
 
@@ -217,6 +309,8 @@ function applyJob(job) {
   $("order-written").textContent = job.written_order.length
     ? job.written_order.join(" → ")
     : "—";
+
+  renderWait(job);
 
   const message = $("job-message");
   message.className = "job-message";
@@ -266,6 +360,7 @@ function renderBlocks(job) {
   const count = state.meta ? state.meta.block_count : 16;
   const compressedRank = job ? job.compressed_rank || {} : {};
   const writtenRank = job ? job.written_rank || {} : {};
+  const slowWrites = job ? job.slow_write_blocks || {} : {};
 
   if (container.children.length !== count) {
     container.innerHTML = "";
@@ -287,11 +382,16 @@ function renderBlocks(job) {
     const info = job && job.blocks ? job.blocks[i] : null;
     const status = info ? info.status : "pending";
     const delay = info ? info.delay_ms : state.slow.get(i) || 0;
+    const writeDelay = Number(slowWrites[String(i)] || 0);
     const el = container.children[i];
-    el.className = `block ${status}${delay > 0 ? " slow" : ""}`;
-    el.title = buildBlockTitle(i, info, delay);
-    el.querySelector(".meta").textContent = delay > 0
-      ? `+${delay}ms`
+    el.className =
+      `block ${status}${delay > 0 ? " slow" : ""}${writeDelay > 0 ? " slow-write" : ""}`;
+    el.title = buildBlockTitle(i, info, delay, writeDelay);
+    const metaParts = [];
+    if (delay > 0) metaParts.push(`压 +${delay}ms`);
+    if (writeDelay > 0) metaParts.push(`写 +${writeDelay}ms`);
+    el.querySelector(".meta").textContent = metaParts.length
+      ? metaParts.join(" ")
       : fmtBytes(info ? info.size : null);
 
     const rank = el.querySelector(".rank");
@@ -309,10 +409,11 @@ function renderBlocks(job) {
   }
 }
 
-function buildBlockTitle(index, info, delay) {
+function buildBlockTitle(index, info, delay, writeDelay = 0) {
   if (!info) return `块 ${index}：待压缩`;
   const parts = [`块 ${index}`, `${fmtBytes(info.size)}`];
-  if (delay > 0) parts.push(`拖慢 +${delay}ms`);
+  if (delay > 0) parts.push(`压缩拖慢 +${delay}ms`);
+  if (writeDelay > 0) parts.push(`写入拖慢 +${writeDelay}ms`);
   parts.push(`状态 ${info.status}`);
   if (info.deflate_bytes) parts.push(`压缩后 ${fmtBytes(info.deflate_bytes)}`);
   return parts.join(" · ");
@@ -365,6 +466,7 @@ async function verifyInBrowser() {
 
 $("job-form").addEventListener("submit", startJob);
 $("add-slow").addEventListener("click", addSlowBlock);
+$("add-slow-write").addEventListener("click", addSlowWriteBlock);
 $("cancel").addEventListener("click", cancelJob);
 $("fail-now").addEventListener("click", failWriteNow);
 $("verify").addEventListener("click", verifyInBrowser);
@@ -373,6 +475,7 @@ $("download-link").addEventListener("click", (event) => {
 });
 
 renderSlowChips();
+renderSlowWriteChips();
 loadMeta().catch((err) => {
   $("form-error").textContent = `初始化失败：${err.message}`;
 });

@@ -51,6 +51,22 @@ MAX_LEVEL = 9
 DEFAULT_LEVEL = 6
 MAX_DELAY_MS = 10_000
 MAX_BASE_DELAY_MS = 5_000
+MAX_SLOW_WRITES = 1
+
+# Why a compression slot is idle while it still cannot claim the next block.
+# The reason is read from the block whose turn it is to be written.  ``pending``
+# is a defensive fallback and should not occur while the three wait conditions
+# hold (the in-turn block is always claimed by then).
+STALL_REASON_LABELS = {
+    "compressing": "还在压缩",
+    "staged": "压好了等开写",
+    "writing": "正在写盘",
+    "pending": "尚未领取",
+}
+STALL_REASON_ORDER = {"compressing": 0, "staged": 1, "writing": 2, "pending": 3}
+# Segments shorter than this are hand-off races (sub-millisecond), not waits
+# worth listing per block.  They still count towards the by-reason totals.
+WAIT_RECORD_MIN = 0.05
 
 
 # --- the built-in backup sample --------------------------------------------
@@ -128,6 +144,10 @@ class JobSettings:
     # Simulated per-block read/compress pacing so the timeline is observable.
     base_delay_ms: int = 0
     slow_blocks: dict[int, int] = field(default_factory=dict)
+    # Simulated extra seconds spent flushing a particular block to disk.  While
+    # that block is being written the writer cannot advance, so both slots can
+    # sit idle with the admission window full.
+    slow_write_blocks: dict[int, int] = field(default_factory=dict)
     fail_write_at: Optional[int] = None
 
 
@@ -184,6 +204,7 @@ class Job:
         self.compressed_order: list[int] = []
         self.written_order: list[int] = []
         self.in_write = False
+        self.writing_index: Optional[int] = None
         self.staging_peak = 0
         self.inflight_peak = 0
         # How often a worker wanted a block but the 2-block window was full.
@@ -193,12 +214,134 @@ class Job:
         # (block index, staged count observed just before it was written)
         self.write_events: list[tuple[int, int]] = []
 
+        # Slot-idle wait accounting.  Keyed by (block whose turn it is to be
+        # written, why the writer cannot proceed).  The aggregate is a single
+        # clock even when both slots are idle, so concurrent waiting is counted
+        # once.  Segments are opened/closed at the exact moment the reason
+        # changes, not when a snapshot happens to be taken.
+        self.wait_key: Optional[tuple[int, str]] = None
+        self.wait_since: Optional[float] = None
+        self.wait_by_key: dict[tuple[int, str], float] = {}
+        self.wait_by_reason: dict[str, float] = {}
+        # Slots currently parked waiting for admission-window space.
+        self.idle_slots = 0
+
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)
         self.stop_event = threading.Event()
         self.threads: list[threading.Thread] = []
 
-    # -- helpers --------------------------------------------------------
+    # -- wait accounting -------------------------------------------------
+
+    def _reason_locked(self) -> tuple[Optional[int], str]:
+        """Return (block whose turn it is to be written, why it cannot go yet).
+
+        Only meaningful while a slot is blocked by a full admission window.
+        The ``writing`` reason wins over the block's own status because the
+        writer marks ``in_write`` before it starts flushing.
+        """
+        index = self.next_write
+        if index >= BLOCK_COUNT:
+            return None, "pending"
+        if self.in_write and self.writing_index == index:
+            return index, "writing"
+        if index in self.completed:
+            return index, "staged"
+        block = self.blocks[index]
+        if block.compressed_at is not None:
+            # Compressed but no longer staged: the writer already popped it.
+            return index, "writing"
+        if block.compress_started_at is not None and not block.dropped:
+            return index, "compressing"
+        return index, "pending"
+
+    def _is_blocked_locked(self) -> bool:
+        """A slot is idle even though blocks remain and it cannot claim one.
+
+        Requires all three: unwritten blocks remain, at least one slot is idle
+        (no idle slot means no wait to attribute), and the admission window is
+        full.  Both slots waiting at once share a single clock.
+        """
+        if self.state != "running" or self.stop_event.is_set():
+            return False
+        if self.next_write >= BLOCK_COUNT or self.next_claim >= BLOCK_COUNT:
+            return False
+        # idle_slots is maintained under the job lock by the workers.
+        if self.idle_slots <= 0:
+            return False
+        return self.next_claim - self.next_write >= MAX_STAGED
+
+    def _update_wait_locked(self, now: float) -> None:
+        """Open, switch or close the current wait segment.
+
+        Called after any state change that can move the reason, including from
+        the writer's slow-flush window, so transitions are recorded even when
+        two 250 ms page polls straddle them.
+        """
+        if not self._is_blocked_locked():
+            self._close_wait_locked(now)
+            return
+        key = self._reason_locked()
+        if key == self.wait_key:
+            return
+        self._close_wait_locked(now)
+        self.wait_key = key
+        self.wait_since = now
+
+    def _close_wait_locked(self, now: float) -> None:
+        if self.wait_key is None or self.wait_since is None:
+            self.wait_key = None
+            self.wait_since = None
+            return
+        duration = max(0.0, now - self.wait_since)
+        if duration >= WAIT_RECORD_MIN:
+            self.wait_by_key[self.wait_key] = (
+                self.wait_by_key.get(self.wait_key, 0.0) + duration
+            )
+        reason = self.wait_key[1]
+        self.wait_by_reason[reason] = self.wait_by_reason.get(reason, 0.0) + duration
+        self.wait_key = None
+        self.wait_since = None
+
+    def _wait_totals_locked(self, now: float) -> dict:
+        by_reason = dict(self.wait_by_reason)
+        by_key = dict(self.wait_by_key)
+        active = None
+        if self.wait_key is not None and self.wait_since is not None:
+            reason = self.wait_key[1]
+            duration = max(0.0, now - self.wait_since)
+            by_reason[reason] = by_reason.get(reason, 0.0) + duration
+            by_key[self.wait_key] = by_key.get(self.wait_key, 0.0) + duration
+            active = {
+                "block": self.wait_key[0],
+                "reason": reason,
+                "reason_label": STALL_REASON_LABELS.get(reason, reason),
+                "seconds": round(duration, 3),
+            }
+        total = sum(by_reason.get(reason, 0.0) for reason in STALL_REASON_LABELS)
+        return {
+            "total": round(total, 3),
+            "by_reason": {
+                reason: round(by_reason.get(reason, 0.0), 3)
+                for reason in STALL_REASON_LABELS
+            },
+            "by_block": [
+                {
+                    "block": block,
+                    "reason": reason,
+                    "reason_label": STALL_REASON_LABELS.get(reason, reason),
+                    "seconds": round(seconds, 3),
+                }
+                for (block, reason), seconds in sorted(
+                    by_key.items(),
+                    key=lambda item: (
+                        item[0][0],
+                        STALL_REASON_ORDER.get(item[0][1], 99),
+                    ),
+                )
+            ],
+            "active": active,
+        }
 
     def _unwritten_count(self) -> int:
         """Compressed (or being written) blocks not yet fully written."""
@@ -222,6 +365,7 @@ class Job:
             self.state = "failed"
             self.error = message
             self.finished_at = time.monotonic()
+            self._close_wait_locked(self.finished_at)
             self.stop_event.set()
             self._drop_staged_locked()
             self.cond.notify_all()
@@ -233,6 +377,7 @@ class Job:
             self.state = "cancelled"
             self.error = "作业已被取消"
             self.finished_at = time.monotonic()
+            self._close_wait_locked(self.finished_at)
             self.stop_event.set()
             self._drop_staged_locked()
             self.cond.notify_all()
@@ -255,6 +400,7 @@ class Job:
             now = time.monotonic()
             elapsed = (self.finished_at or now) - self.started_at
             staged_now = self._unwritten_count()
+            wait = self._wait_totals_locked(now)
             return {
                 "job_id": self.id,
                 "state": self.state,
@@ -269,6 +415,10 @@ class Job:
                 "max_staged": MAX_STAGED,
                 "slow_blocks": {
                     str(k): v for k, v in sorted(self.settings.slow_blocks.items())
+                },
+                "slow_write_blocks": {
+                    str(k): v
+                    for k, v in sorted(self.settings.slow_write_blocks.items())
                 },
                 "fail_write_at": self.settings.fail_write_at,
                 "compressed_order": list(self.compressed_order),
@@ -289,6 +439,8 @@ class Job:
                 "inflight": max(0, self.next_claim - self.next_write),
                 "inflight_peak": self.inflight_peak,
                 "stall_events": self.stall_events,
+                "slot_wait": wait,
+                "idle_slots": self.idle_slots,
                 "fail_next_armed": self.fail_next and self.state == "running",
                 "write_events": [
                     {"block": idx, "staged_at_write": staged}
@@ -350,37 +502,56 @@ class Job:
     def _claim_block(self, slot: int) -> Optional[int]:
         """Claim the next block, waiting for admission-window space."""
         stalled = False
-        with self.cond:
-            while not self.stop_event.is_set():
-                window_full = (
-                    self.next_claim < BLOCK_COUNT
-                    and self.next_claim - self.next_write >= MAX_STAGED
-                )
-                if window_full:
-                    if not stalled:
-                        stalled = True
-                        self.stall_events += 1
+        parked = False
+        try:
+            with self.cond:
+                while not self.stop_event.is_set():
+                    window_full = (
+                        self.next_claim < BLOCK_COUNT
+                        and self.next_claim - self.next_write >= MAX_STAGED
+                    )
+                    if window_full:
+                        if not stalled:
+                            stalled = True
+                            self.stall_events += 1
+                        if not parked:
+                            parked = True
+                            self.idle_slots += 1
+                            self._update_wait_locked(time.monotonic())
+                        self.cond.wait(0.2)
+                        continue
+                    if (
+                        self.next_claim < BLOCK_COUNT
+                        and self.next_claim - self.next_write < MAX_STAGED
+                    ):
+                        if parked:
+                            parked = False
+                            self.idle_slots = max(0, self.idle_slots - 1)
+                        index = self.next_claim
+                        self.next_claim += 1
+                        block = self.blocks[index]
+                        block.slot = slot
+                        block.compress_started_at = time.monotonic()
+                        block.delay_ms = self.settings.slow_blocks.get(
+                            index, 0
+                        )
+                        self.inflight_peak = max(
+                            self.inflight_peak, self.next_claim - self.next_write
+                        )
+                        # Re-evaluate after the claim: the window may be full
+                        # again for any slot that is still parked.
+                        self._update_wait_locked(time.monotonic())
+                        self.cond.notify_all()
+                        return index
+                    # All blocks claimed but not all written: wait for the writer.
                     self.cond.wait(0.2)
-                    continue
-                if (
-                    self.next_claim < BLOCK_COUNT
-                    and self.next_claim - self.next_write < MAX_STAGED
-                ):
-                    index = self.next_claim
-                    self.next_claim += 1
-                    block = self.blocks[index]
-                    block.slot = slot
-                    block.compress_started_at = time.monotonic()
-                    block.delay_ms = self.settings.slow_blocks.get(
-                        index, 0
-                    )
-                    self.inflight_peak = max(
-                        self.inflight_peak, self.next_claim - self.next_write
-                    )
-                    return index
-                # All blocks claimed but not all written: wait for the writer.
-                self.cond.wait(0.2)
-            return None
+                return None
+        finally:
+            with self.cond:
+                if parked:
+                    self.idle_slots = max(0, self.idle_slots - 1)
+                    self._update_wait_locked(time.monotonic())
+                    self.cond.notify_all()
 
     def _compress_main(self, slot: int) -> None:
         while True:
@@ -406,6 +577,10 @@ class Job:
                 block.compressed_at = time.monotonic()
                 block.deflate_bytes = len(fragment)
                 self.staging_peak = max(self.staging_peak, self._unwritten_count())
+                # If slot 0 stays parked while slot 1 makes the writer's block
+                # ready, the idle reason moves from "compressing" to "staged";
+                # close the old segment now instead of at the next page poll.
+                self._update_wait_locked(time.monotonic())
                 self.cond.notify_all()
 
     # -- ordered writer --------------------------------------------------
@@ -430,28 +605,38 @@ class Job:
                     index = self.next_write
                     fragment = self.completed.pop(index)
                     self.in_write = True
+                    self.writing_index = index
                     staged_now = self._unwritten_count()
                     self.staging_peak = max(self.staging_peak, staged_now)
                     self.write_events.append((index, staged_now))
                     manual_failure = self.fail_next
                     if manual_failure:
                         self.fail_next = False
+                    self._update_wait_locked(time.monotonic())
                 # The in-turn block is written even if later blocks are staged.
                 if manual_failure:
                     writer.steps += 1
                     raise OSError(
                         f"模拟 ENOSPC：手动触发，第 {writer.steps} 次块写入失败"
                     )
+                slow_write_ms = self.settings.slow_write_blocks.get(index, 0)
+                if slow_write_ms and self.stop_event.wait(slow_write_ms / 1000.0):
+                    # Cancelled/failed mid-flush: the ``finally`` block below
+                    # releases in_write and freezes the wait accounting.
+                    return
                 writer.write_block(fragment)
                 crc = zlib.crc32(BLOCKS[index], crc)
                 total += len(BLOCKS[index])
                 with self.cond:
                     self.in_write = False
+                    self.writing_index = None
                     if self.stop_event.is_set():
                         return  # aborted or cancelled mid-write; do not record
                     self.written_order.append(index)
                     self.blocks[index].written_at = time.monotonic()
                     self.next_write += 1
+                    # next_write moved: the block idle slots wait on changed.
+                    self._update_wait_locked(time.monotonic())
                     self.cond.notify_all()
                     last = self.next_write == BLOCK_COUNT
                 if last:
@@ -463,6 +648,7 @@ class Job:
                     self.gz_size = self.final_path.stat().st_size
                     self.state = "complete"
                 self.finished_at = time.monotonic()
+                self._close_wait_locked(self.finished_at)
                 self.stop_event.set()
                 self.cond.notify_all()
         except OSError as exc:
@@ -472,8 +658,12 @@ class Job:
         finally:
             with self.cond:
                 self.in_write = False
+                self.writing_index = None
                 if self.finished_at is None:
                     self.finished_at = time.monotonic()
+                # Freeze the accounting at the instant the job ends, even if
+                # failure/cancellation happened while a slow flush was running.
+                self._close_wait_locked(self.finished_at)
                 self.stop_event.set()
                 self.cond.notify_all()
             if self.state != "complete":

@@ -39,6 +39,16 @@
       <div id="slow-list" class="chip-list" aria-live="polite"></div>
 
       <div class="field-row">
+        <label for="slow-write-block">拖慢指定块写入</label>
+        <select id="slow-write-block" name="slow-write-block"></select>
+        <input id="slow-write-delay" name="slow-write-delay" type="number" min="0" max="10000" step="50" value="900" title="延迟毫秒">
+        <span class="unit">ms</span>
+        <button type="button" id="add-slow-write" class="ghost">添加</button>
+        <span class="hint">只选一块：让写入器在该块多刷一会儿盘，制造压缩位空等</span>
+      </div>
+      <div id="slow-write-list" class="chip-list" aria-live="polite"></div>
+
+      <div class="field-row">
         <label for="fail-at">模拟写盘失败</label>
         <select id="fail-at" name="fail-at">
           <option value="">不模拟</option>
@@ -66,10 +76,27 @@
       <div class="metric"><span class="label">暂存峰值</span><strong id="m-peak">0</strong><span class="cap">上限 2</span></div>
       <div class="metric"><span class="label">当前暂存</span><strong id="m-staging">0</strong></div>
       <div class="metric"><span class="label">在途（已领未写）</span><strong id="m-inflight">0</strong><span class="cap">峰值 <span id="m-inflight-peak">0</span>，含线程内</span></div>
+      <div class="metric"><span class="label">压缩位空等</span><strong id="m-wait-total">0.00s</strong><span class="cap">两槽同时等只算一份</span></div>
       <div class="metric"><span class="label">耗时</span><strong id="m-elapsed">0.00s</strong></div>
       <div class="metric"><span class="label">gzip 大小</span><strong id="m-size">—</strong></div>
     </div>
     <p id="job-message" class="job-message" role="status"></p>
+
+    <div class="wait-panel">
+      <div class="wait-head">
+        <h3>压缩位为什么空着</h3>
+        <span id="wait-active" class="wait-active">—</span>
+      </div>
+      <p class="hint wait-rule">只在「还有块没领、至少一个压缩位空闲、两个在途名额都占满」时计时；看的是轮到写入的那块。</p>
+      <div class="wait-reasons">
+        <div class="wait-reason"><span class="dot wait-compressing"></span>还在压缩 <strong id="w-compressing">0.00s</strong></div>
+        <div class="wait-reason"><span class="dot wait-staged"></span>压好了等开写 <strong id="w-staged">0.00s</strong></div>
+        <div class="wait-reason"><span class="dot wait-writing"></span>正在写盘 <strong id="w-writing">0.00s</strong></div>
+      </div>
+      <div class="wait-blocks">
+        <div class="order-row"><span class="label">按块累计</span><code id="wait-by-block">—</code></div>
+      </div>
+    </div>
     <div class="order-rows">
       <div class="order-row"><span class="label">压完顺序</span><code id="order-compressed">—</code></div>
       <div class="order-row"><span class="label">写完顺序</span><code id="order-written">—</code></div>
@@ -85,6 +112,7 @@
         <span class="dot compressed"></span>已压好·暂存
         <span class="dot written"></span>已写入
         <span class="dot slow"></span>被拖慢
+        <span class="dot slow-write"></span>写入拖慢
         <span class="dot dropped"></span>已丢弃
       </div>
     </div>
@@ -108,6 +136,8 @@
       <li>16 个 48 KiB 块 = 768 KiB 内置备份样例；两个压缩位轮流领块，写入器严格按块号写。</li>
       <li>领块前先占一个“已领未写”名额，名额上限 2，所以已压好待写、或还留在压缩线程里的块合计最多 2 块；压缩位因此会自然等写入器让出名额。</li>
       <li>被拖慢的块只占住它自己的压缩位和名额，写入器从不因后面的暂存块而跳过它——轮到谁写谁。</li>
+      <li>压缩位空着却领不到下一块时，页面会按「卡住的块号 + 原因」累计等待：只有还有块没领、至少一个压缩位空闲、两个在途名额都占满时才计时；两个位同时等只算一份。</li>
+      <li>原因看轮到写入的那块：还在压缩 / 压好了等开写 / 正在写盘。原因一变立即换一项累计（不等下一次刷新）；失败或取消时统计截在作业结束那一刻。</li>
       <li>写盘失败会立刻结束作业、释放暂存、删除残包；页面报错且下载按钮保持禁用。</li>
       <li>解压校验：浏览器拿到 gzip 后用 <code>DecompressionStream('gzip')</code> 解压，和 <code>/api/sample</code> 对比 SHA-256。</li>
     </ul>

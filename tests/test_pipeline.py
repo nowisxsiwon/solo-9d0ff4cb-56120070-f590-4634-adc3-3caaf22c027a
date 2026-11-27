@@ -119,6 +119,197 @@ def test_slow_block_does_not_let_later_blocks_pass_writer(workdir):
 
 
 # ---------------------------------------------------------------------------
+# slot-idle wait attribution
+# ---------------------------------------------------------------------------
+
+
+def _idle_job(tmp_path):
+    """A Job with no threads; wait bookkeeping is driven by hand."""
+    return compressor.Job("idle", JobSettings(level=1), tmp_path)
+
+
+def test_wait_needs_all_three_conditions(tmp_path):
+    job = _idle_job(tmp_path)
+    now = time.monotonic()
+    with job.cond:
+        job.next_claim, job.next_write = 2, 0
+        job.idle_slots = 0  # both slots busy: no idle slot, no wait
+        job.blocks[0].compress_started_at = now
+        job._update_wait_locked(now)
+        assert job.wait_key is None
+
+        job.idle_slots = 1
+        job.next_claim = 1  # window not full
+        job._update_wait_locked(now)
+        assert job.wait_key is None
+
+        job.next_claim = BLOCK_COUNT  # no blocks left to claim
+        job.next_write = BLOCK_COUNT - 1
+        job._update_wait_locked(now)
+        assert job.wait_key is None
+
+        job.next_claim, job.next_write = 2, 0
+        job._update_wait_locked(now)
+    assert job.wait_key == (0, "compressing")
+
+
+def test_wait_reason_switches_at_the_moment_it_changes(tmp_path):
+    job = _idle_job(tmp_path)
+    base = time.monotonic()
+    with job.cond:
+        job.next_claim, job.next_write = 2, 0
+        job.idle_slots = 1
+        job.blocks[0].compress_started_at = base
+        job._update_wait_locked(base)
+        assert job._wait_totals_locked(base)["active"]["reason"] == "compressing"
+
+        # Block 0 finishes compressing at base+0.4: the reason moves to
+        # "staged" right here, even though no page poll happens in between.
+        job.completed[0] = b"fragment"
+        job.blocks[0].compressed_at = base + 0.4
+        job._update_wait_locked(base + 0.4)
+        assert job._wait_totals_locked(base + 0.4)["active"]["reason"] == "staged"
+
+        # The writer pops it and starts flushing at base+0.5: "writing".
+        job.completed.pop(0)
+        job.in_write = True
+        job.writing_index = 0
+        job._update_wait_locked(base + 0.5)
+        assert job._wait_totals_locked(base + 0.5)["active"]["reason"] == "writing"
+
+        # The write lands at base+0.9; the window reopens, so the wait ends.
+        job.in_write = False
+        job.writing_index = None
+        job.next_write = 1
+        job._update_wait_locked(base + 0.9)
+        assert job._wait_totals_locked(base + 0.9)["active"] is None
+        totals = job._wait_totals_locked(base + 0.9)
+
+    assert totals["by_reason"]["compressing"] == pytest.approx(0.4, abs=1e-6)
+    assert totals["by_reason"]["staged"] == pytest.approx(0.1, abs=1e-6)
+    assert totals["by_reason"]["writing"] == pytest.approx(0.4, abs=1e-6)
+    assert totals["total"] == pytest.approx(0.9, abs=1e-6)
+
+
+def test_both_slots_waiting_counts_once(tmp_path):
+    job = _idle_job(tmp_path)
+    base = time.monotonic()
+    with job.cond:
+        job.next_claim, job.next_write = 2, 0
+        job.blocks[0].compress_started_at = base
+        job.idle_slots = 2  # both compression slots are parked
+        job._update_wait_locked(base)
+        job.wait_since = base - 0.5
+        job._update_wait_locked(base)
+        # Slot 0 picks work up again; slot 1 is still waiting.
+        job.idle_slots = 1
+        job._update_wait_locked(base)
+        totals = job.snapshot()["slot_wait"]
+    # 0.5 s of waiting, not 2 × 0.5 s.
+    assert totals["by_reason"]["compressing"] == pytest.approx(0.5, abs=0.02)
+    assert totals["total"] == pytest.approx(0.5, abs=0.02)
+
+
+def test_wait_by_block_aggregates_per_block_and_reason(tmp_path):
+    job = _idle_job(tmp_path)
+    base = time.monotonic()
+    with job.cond:
+        job.next_claim, job.next_write = 4, 2
+        job.idle_slots = 1
+        job.blocks[2].compress_started_at = base
+        job._update_wait_locked(base)
+        job.wait_since = base - 0.3
+        job._update_wait_locked(base)
+        job.blocks[2].compressed_at = base
+        job.completed[2] = b"x"
+        job._update_wait_locked(base)
+        job.wait_since = base - 0.2
+        job._update_wait_locked(base)
+        totals = job.snapshot()["slot_wait"]
+    rows = {(row["block"], row["reason"]): row["seconds"] for row in totals["by_block"]}
+    assert rows[(2, "compressing")] == pytest.approx(0.3, abs=0.02)
+    assert rows[(2, "staged")] == pytest.approx(0.2, abs=0.02)
+    assert all(row["block"] == 2 for row in totals["by_block"])
+
+
+def test_slow_compression_attributes_wait_to_the_in_turn_block(workdir):
+    job = run_job(JobSettings(level=1, slow_blocks={0: 500}), workdir)
+    snap = job.snapshot()
+    assert snap["state"] == "complete"
+    wait = snap["slot_wait"]
+    assert wait["by_reason"]["compressing"] >= 0.4
+    assert ("compressing", 0) in [
+        (row["reason"], row["block"]) for row in wait["by_block"]
+    ]
+    # One clock for two idle slots: far below 2 × 0.5.
+    assert wait["total"] < 0.8
+
+
+def test_slow_write_attributes_wait_to_writing(workdir):
+    job = run_job(JobSettings(level=1, slow_write_blocks={0: 500}), workdir)
+    snap = job.snapshot()
+    assert snap["state"] == "complete"
+    assert snap["written_order"] == list(range(BLOCK_COUNT))
+    wait = snap["slot_wait"]
+    assert wait["by_reason"]["writing"] >= 0.4
+    rows = [(row["reason"], row["block"]) for row in wait["by_block"]]
+    assert ("writing", 0) in rows
+    assert decompressed(job.final_path) == SAMPLE
+
+
+def test_cancel_mid_slow_write_freezes_the_statistics(workdir):
+    manager = JobManager(workdir)
+    job = manager.create(JobSettings(level=1, slow_write_blocks={0: 3000}))
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        wait = job.snapshot()["slot_wait"]
+        if wait["active"] and wait["active"]["reason"] == "writing":
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("never observed the writing wait")
+
+    job.cancel()
+    assert job.wait(timeout=10) is True
+    frozen = job.snapshot()["slot_wait"]
+    assert frozen["active"] is None
+    time.sleep(0.25)
+    later = job.snapshot()["slot_wait"]
+    assert later["total"] == frozen["total"]
+    assert later["by_reason"] == frozen["by_reason"]
+    assert not job.final_path.exists() and not job.partial_path.exists()
+
+
+def test_failure_mid_slow_write_freezes_the_statistics(workdir):
+    job = compressor.Job("fail-slow", JobSettings(level=1, slow_write_blocks={0: 3000}), workdir)
+    job.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        wait = job.snapshot()["slot_wait"]
+        if wait["active"] and wait["active"]["reason"] == "writing":
+            break
+        time.sleep(0.02)
+    else:
+        job.wait(timeout=10)
+        pytest.fail("never observed the writing wait")
+
+    job.fail("测试：写到一半失败")
+    assert job.wait(timeout=10) is True
+    frozen = job.snapshot()["slot_wait"]
+    assert frozen["active"] is None
+    time.sleep(0.25)
+    assert job.snapshot()["slot_wait"]["total"] == frozen["total"]
+    assert job.state == "failed"
+
+
+def test_fast_job_records_almost_no_slot_wait(workdir):
+    job = run_job(JobSettings(level=1), workdir)
+    snap = job.snapshot()
+    assert snap["state"] == "complete"
+    assert snap["slot_wait"]["total"] < 0.1
+
+
+# ---------------------------------------------------------------------------
 # write failure
 # ---------------------------------------------------------------------------
 
@@ -321,6 +512,41 @@ def test_api_validation(client, payload, fragment):
         return
     assert response.status_code == 400, response.get_json()
     assert fragment in response.get_json()["error"]
+
+
+def test_api_validation_wait_and_slow_write(client):
+    created = client.post(
+        "/api/jobs", json={"slow_write_blocks": {"2": 400}, "base_delay_ms": 5}
+    )
+    assert created.status_code == 201, created.get_json()
+    payload = created.get_json()
+    client.post(f"/api/jobs/{payload['job_id']}/cancel")
+    _wait_for(client, payload["job_id"])
+
+    for bad, fragment in (
+        ({"slow_write_blocks": {"99": 10}}, "块号"),
+        ({"slow_write_blocks": {"1": -1}}, "写盘延迟"),
+        ({"slow_write_blocks": {"1": "x"}}, "写盘延迟"),
+        ({"slow_write_blocks": {"1": 10, "2": 10}}, "最多"),
+    ):
+        response = client.post("/api/jobs", json=bad)
+        assert response.status_code == 400, response.get_json()
+        assert fragment in response.get_json()["error"]
+
+
+def test_api_snapshot_exposes_slot_wait(client):
+    created = client.post(
+        "/api/jobs", json={"level": 1, "slow_write_blocks": {"0": 900}}
+    )
+    assert created.status_code == 201
+    job_id = created.get_json()["job_id"]
+    snap = _wait_for(client, job_id)
+    assert snap["state"] == "complete"
+    wait = snap["slot_wait"]
+    assert wait["by_reason"]["writing"] >= 0.6
+    assert {"block", "reason", "reason_label", "seconds"} <= set(wait["by_block"][0])
+    assert snap["slow_write_blocks"] == {"0": 900}
+    assert gzip.decompress(client.get(f"/api/jobs/{job_id}/download").data) == SAMPLE
 
 
 def test_api_unknown_job(client):

@@ -161,6 +161,142 @@ def scenario_write_failure(client) -> dict:
     return snap
 
 
+def scenario_slow_compression(client) -> dict:
+    print("\n== 场景 C：块 0 拖慢 700ms（两个压缩位一起空等，只算一份） ==")
+    created = client.post(
+        "/api/jobs",
+        json={"level": 1, "slow_blocks": {"0": 700}},
+    )
+    if created.status_code != 201:
+        check("作业创建", False, json.dumps(created.get_json(), ensure_ascii=False))
+        return {}
+    snap, observed_peak = wait(client, created.get_json()["job_id"])
+    wait_stats = snap["slot_wait"]
+    print("  state:", snap["state"])
+    print("  by_reason:", wait_stats["by_reason"])
+    print("  by_block :", wait_stats["by_block"])
+
+    compressing = wait_stats["by_reason"]["compressing"]
+    check("作业完成", snap["state"] == "complete", str(snap.get("error")))
+    check(
+        "空等归因到「块 0 · 还在压缩」",
+        {"block": 0, "reason": "compressing"}
+        in [{"block": r["block"], "reason": r["reason"]} for r in wait_stats["by_block"]],
+        str(wait_stats["by_block"]),
+    )
+    check(
+        "压缩位空等 ≈ 慢块时长（约 0.7s）",
+        0.5 <= compressing <= 1.0,
+        f"compressing={compressing:.3f}s",
+    )
+    check(
+        "两位同时空等只计一份（总时长 < 2 × 0.7s）",
+        wait_stats["total"] < 1.4,
+        f"total={wait_stats['total']:.3f}s",
+    )
+    check("暂存峰值 ≤ 2", snap["staging_peak"] <= MAX_STAGED, f"peak={snap['staging_peak']}")
+    download = client.get(f"/api/jobs/{snap['job_id']}/download")
+    check(
+        "产物解压后与样例一致",
+        download.status_code == 200 and gzip.decompress(download.data) == SAMPLE,
+    )
+    return snap
+
+
+def scenario_slow_write(client) -> dict:
+    print("\n== 场景 D：块 0 写入拖慢 800ms（两个压缩位等写入器） ==")
+    created = client.post(
+        "/api/jobs",
+        json={"level": 1, "slow_write_blocks": {"0": 800}},
+    )
+    if created.status_code != 201:
+        check("作业创建", False, json.dumps(created.get_json(), ensure_ascii=False))
+        return {}
+    job_id = created.get_json()["job_id"]
+    snap, observed_peak = wait(client, job_id)
+    wait_stats = snap["slot_wait"]
+    print("  state:", snap["state"])
+    print("  written_order:", snap["written_order"])
+    print("  by_reason:", wait_stats["by_reason"])
+    print("  by_block :", wait_stats["by_block"])
+
+    rows = [{"block": r["block"], "reason": r["reason"]} for r in wait_stats["by_block"]]
+    check("作业完成", snap["state"] == "complete", str(snap.get("error")))
+    check(
+        "空等归因到「块 0 · 正在写盘」",
+        {"block": 0, "reason": "writing"} in rows,
+        str(rows),
+    )
+    check(
+        "写盘空等 ≈ 0.8s",
+        wait_stats["by_reason"]["writing"] >= 0.6,
+        f"writing={wait_stats['by_reason']['writing']:.3f}s",
+    )
+    check(
+        "慢写盘期间仍有在途块占满名额",
+        snap["inflight_peak"] == MAX_STAGED,
+        f"inflight_peak={snap['inflight_peak']}",
+    )
+    check(
+        "写入仍按原块序",
+        snap["written_order"] == list(range(BLOCK_COUNT)),
+    )
+    download = client.get(f"/api/jobs/{job_id}/download")
+    check(
+        "产物解压后与样例一致",
+        download.status_code == 200 and gzip.decompress(download.data) == SAMPLE,
+    )
+    return snap
+
+
+def scenario_cancel_mid_write(client) -> dict:
+    print("\n== 场景 E：慢写盘途中取消（统计截在结束那一刻） ==")
+    created = client.post(
+        "/api/jobs",
+        json={"level": 1, "slow_write_blocks": {"0": 3000}},
+    )
+    if created.status_code != 201:
+        check("作业创建", False, json.dumps(created.get_json(), ensure_ascii=False))
+        return {}
+    job_id = created.get_json()["job_id"]
+
+    saw_writing_wait = False
+    for _ in range(200):
+        snap = client.get(f"/api/jobs/{job_id}").get_json()
+        active = snap["slot_wait"]["active"]
+        if active and active["reason"] == "writing":
+            saw_writing_wait = True
+            break
+        time.sleep(0.02)
+    check("取消前观察到「正在写盘」空等", saw_writing_wait, str(active))
+
+    cancelled = client.post(f"/api/jobs/{job_id}/cancel")
+    check("取消请求成功", cancelled.status_code == 200, f"HTTP {cancelled.status_code}")
+    snap = cancelled.get_json()
+    frozen = snap["slot_wait"]
+    check("作业状态为 cancelled", snap["state"] == "cancelled")
+    check("结束后不再有活动空等段", frozen["active"] is None, str(frozen["active"]))
+    check("结束后不再累积", frozen["by_reason"]["writing"] > 0, str(frozen["by_reason"]))
+
+    time.sleep(0.3)
+    later = client.get(f"/api/jobs/{job_id}").get_json()["slot_wait"]
+    check(
+        "取消后统计定格（0.3s 后数值不变）",
+        later == frozen,
+        f"before={frozen['total']} after={later['total']}",
+    )
+    check("取消后暂存已释放", snap["staging_now"] == 0)
+    check("取消后不可下载", snap["download_ready"] is False)
+    check(
+        "取消后下载接口 409",
+        client.get(f"/api/jobs/{job_id}/download").status_code == 409,
+    )
+    job_dir = app_module.manager.get(job_id).job_dir
+    leftovers = sorted(p.name for p in job_dir.iterdir()) if job_dir.exists() else []
+    check("产物目录无残留文件", leftovers == [], str(leftovers))
+    return snap
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="drill-verify-"))
     app_module.manager = app_module._prepare_data_dir(tmp)
@@ -179,6 +315,9 @@ def main() -> int:
 
         scenario_slow_block(client)
         scenario_write_failure(client)
+        scenario_slow_compression(client)
+        scenario_slow_write(client)
+        scenario_cancel_mid_write(client)
 
     print("\n== 结果 ==")
     if failures:

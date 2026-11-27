@@ -25,10 +25,12 @@ from compressor import (
     MAX_BASE_DELAY_MS,
     MAX_DELAY_MS,
     MAX_LEVEL,
+    MAX_SLOW_WRITES,
     MAX_STAGED,
     MIN_LEVEL,
     SAMPLE,
     SAMPLE_SHA256,
+    STALL_REASON_LABELS,
     TOTAL_SIZE,
     Conflict,
     JobError,
@@ -115,10 +117,33 @@ def _parse_settings(payload: dict) -> JobSettings:
             raise JobError(f"写盘失败步号必须在 1–{BLOCK_COUNT} 之间")
         fail_at = fail_raw
 
+    slow_write_raw = payload.get("slow_write_blocks") or {}
+    if not isinstance(slow_write_raw, dict):
+        raise JobError("slow_write_blocks 必须是 {块号: 延迟毫秒} 对象")
+    slow_write: dict[int, int] = {}
+    for key, value in slow_write_raw.items():
+        try:
+            index = int(key)
+        except (TypeError, ValueError):
+            raise JobError(f"非法块号：{key!r}") from None
+        if not (0 <= index < BLOCK_COUNT):
+            raise JobError(f"块号必须在 0–{BLOCK_COUNT - 1} 之间")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise JobError("写盘延迟必须是整数毫秒")
+        if not (0 <= value <= MAX_DELAY_MS):
+            raise JobError(f"写盘延迟必须在 0–{MAX_DELAY_MS} 毫秒之间")
+        if index in slow_write:
+            raise JobError(f"块 {index} 重复设置")
+        if value > 0:
+            slow_write[index] = value
+    if len(slow_write) > MAX_SLOW_WRITES:
+        raise JobError(f"最多只能拖慢 {MAX_SLOW_WRITES} 个块的写入")
+
     return JobSettings(
         level=level_raw,
         base_delay_ms=base_raw,
         slow_blocks=slow,
+        slow_write_blocks=slow_write,
         fail_write_at=fail_at,
     )
 
@@ -146,6 +171,8 @@ def meta():
             "default_level": DEFAULT_LEVEL,
             "sample_sha256": SAMPLE_SHA256,
             "base_delay_max": MAX_BASE_DELAY_MS,
+            "max_slow_writes": MAX_SLOW_WRITES,
+            "stall_reasons": list(STALL_REASON_LABELS),
             "data_dir": str(DATA_DIR),
         }
     )
